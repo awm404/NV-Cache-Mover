@@ -8,7 +8,78 @@ public enum CacheLinkState
     NotCreatedYet,
     LocalOnDefaultDrive,
     LinkedToTarget,
-    LinkedElsewhere
+    LinkedSharedRoot,
+    LinkedElsewhere,
+    BrokenLink
+}
+
+public enum MigrationActionKind
+{
+    AlreadyMoved,
+    Moved,
+    Repointed,
+    CreatedLink,
+    RepairedBrokenLink,
+    Restored,
+    AlreadyLocal,
+    Failed
+}
+
+public sealed class CacheVerificationResult
+{
+    public required string ItemId { get; init; }
+    public required string DisplayName { get; init; }
+    public required CacheLinkState State { get; init; }
+    public bool IsHealthy { get; init; }
+    public bool JunctionExists { get; init; }
+    public bool TargetMatchesDesired { get; init; }
+    public bool TargetDirectoryExists { get; init; }
+    public bool IoRedirectVerified { get; init; }
+    public bool EnvVarVerified { get; init; } = true;
+    public bool IntegrityLevelVerified { get; init; } = true;
+    public string? ActualTarget { get; init; }
+    public string? DesiredTarget { get; init; }
+    public List<string> Warnings { get; init; } = [];
+    public List<string> Errors { get; init; } = [];
+}
+
+public sealed class MigrationItemOutcome
+{
+    public required string ItemId { get; init; }
+    public required string DisplayName { get; init; }
+    public required MigrationActionKind Action { get; init; }
+    public int FilesCopied { get; init; }
+    public int FilesSkippedIdentical { get; init; }
+    public int FilesPreservedNewerAtTarget { get; init; }
+    public long BytesCopied { get; init; }
+    public string? TargetPath { get; init; }
+    public CacheVerificationResult? Verification { get; init; }
+    public string? ErrorMessage { get; init; }
+
+    public bool Succeeded => Action != MigrationActionKind.Failed;
+}
+
+public sealed class MigrationBatchResult
+{
+    public List<MigrationItemOutcome> Outcomes { get; init; } = [];
+
+    public int SucceededCount => Outcomes.Count(o => o.Succeeded);
+    public int AlreadyDoneCount => Outcomes.Count(o => o.Action is MigrationActionKind.AlreadyMoved or MigrationActionKind.AlreadyLocal);
+    public int ChangedCount => Outcomes.Count(o => o.Action is MigrationActionKind.Moved or MigrationActionKind.Repointed or MigrationActionKind.CreatedLink or MigrationActionKind.RepairedBrokenLink or MigrationActionKind.Restored);
+    public int FailedCount => Outcomes.Count(o => o.Action == MigrationActionKind.Failed);
+    public bool AllSucceeded => FailedCount == 0;
+}
+
+public sealed class MigrationPlanItem
+{
+    public required string ItemId { get; init; }
+    public required string DisplayName { get; init; }
+    public required CacheLinkState CurrentState { get; init; }
+    public required string CurrentPhysicalPath { get; init; }
+    public required string DesiredTargetPath { get; init; }
+    public required MigrationActionKind PlannedAction { get; init; }
+    public required string Summary { get; init; }
+    public bool HasTargetOverlap { get; init; }
 }
 
 public sealed class CacheItemModel : INotifyPropertyChanged
@@ -18,6 +89,8 @@ public sealed class CacheItemModel : INotifyPropertyChanged
     private string _statusText = "Checking...";
     private string _badgeLabel = "CHECKING";
     private string _currentPhysicalPath = "";
+    private string _verificationSummary = "";
+    private bool _hasTargetOverlap;
     private long _sizeBytes;
     private string _sizeText = "0 MB";
 
@@ -30,6 +103,7 @@ public sealed class CacheItemModel : INotifyPropertyChanged
     public string[] ExpectedChildFolders { get; init; } = [];
     public string[] ExcludedSiblingFoldersWhenSharedRoot { get; init; } = [];
     public bool SetsOpenGlEnvVar { get; init; }
+    public bool RequiresLowIntegrity { get; init; }
 
     public bool IsSelected
     {
@@ -48,17 +122,29 @@ public sealed class CacheItemModel : INotifyPropertyChanged
                 BadgeLabel = value switch
                 {
                     CacheLinkState.LinkedToTarget => "LINKED",
-                    CacheLinkState.LinkedElsewhere => "LINKED",
+                    CacheLinkState.LinkedSharedRoot => "SHARED ROOT",
+                    CacheLinkState.LinkedElsewhere => "OTHER LINK",
+                    CacheLinkState.BrokenLink => "BROKEN",
                     CacheLinkState.NotCreatedYet => "STANDBY",
                     _ => "LOCAL C:"
                 };
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(IsLinked));
+                OnPropertyChanged(nameof(IsLinkedToCurrentTarget));
+                OnPropertyChanged(nameof(IsBrokenLink));
+                OnPropertyChanged(nameof(NeedsMigration));
             }
         }
     }
 
-    public bool IsLinked => _state is CacheLinkState.LinkedToTarget or CacheLinkState.LinkedElsewhere;
+    public bool IsLinked => _state is CacheLinkState.LinkedToTarget
+        or CacheLinkState.LinkedSharedRoot
+        or CacheLinkState.LinkedElsewhere
+        or CacheLinkState.BrokenLink;
+
+    public bool IsLinkedToCurrentTarget => _state == CacheLinkState.LinkedToTarget;
+    public bool IsBrokenLink => _state == CacheLinkState.BrokenLink;
+    public bool NeedsMigration => _state != CacheLinkState.LinkedToTarget;
 
     public string BadgeLabel
     {
@@ -70,6 +156,18 @@ public sealed class CacheItemModel : INotifyPropertyChanged
     {
         get => _statusText;
         set { if (_statusText != value) { _statusText = value; OnPropertyChanged(); } }
+    }
+
+    public string VerificationSummary
+    {
+        get => _verificationSummary;
+        set { if (_verificationSummary != value) { _verificationSummary = value; OnPropertyChanged(); } }
+    }
+
+    public bool HasTargetOverlap
+    {
+        get => _hasTargetOverlap;
+        set { if (_hasTargetOverlap != value) { _hasTargetOverlap = value; OnPropertyChanged(); } }
     }
 
     public string CurrentPhysicalPath

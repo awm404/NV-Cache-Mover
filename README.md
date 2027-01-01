@@ -72,14 +72,32 @@ Because those processes run under your current Windows user token, `LiveHandleUn
 
 ### CLI Usage
 ```powershell
-# Inspect current junction targets and cache footprint
+# Inspect current junction targets, overlap warnings, and cache footprint
 .\NvidiaCacheMover.exe --status
+
+# Verify all junctions with live I/O redirect, ACL, and environment checks
+.\NvidiaCacheMover.exe --verify
+
+# Preview what will be moved vs skipped as already moved (read-only dry run)
+.\NvidiaCacheMover.exe --move "D:\NVIDIA_Cache" --dry-run
 
 # Relocate and link all cache modules to a target NTFS folder
 .\NvidiaCacheMover.exe --move "D:\NVIDIA_Cache"
 
+# Relocate only specific modules (IDs: local_nvidia, d3dscache, locallow_nvidia, computecache, ota_artifacts)
+.\NvidiaCacheMover.exe --move "D:\NVIDIA_Cache" --only locallow_nvidia,computecache
+
+# Restore linked modules back to their default C: folders
+.\NvidiaCacheMover.exe --restore
+
 # Purge leftover downloaded driver installers from ota-artifacts
 .\NvidiaCacheMover.exe --clean-ota
+```
+
+### Running Tests
+```powershell
+# Runs isolated sandbox tests in temp folders without touching live caches
+dotnet test NvidiaCacheMover.Tests\NvidiaCacheMover.Tests.csproj -c Release
 ```
 
 ---

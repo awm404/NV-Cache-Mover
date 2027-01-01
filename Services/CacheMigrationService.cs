@@ -3,9 +3,21 @@ using NvidiaCacheMover.Models;
 
 namespace NvidiaCacheMover.Services;
 
+public sealed class CacheMigrationOptions
+{
+    public bool ManageEnvironmentVariables { get; init; } = true;
+    public bool ManageIntegrityLevels { get; init; } = true;
+}
+
 public sealed class CacheMigrationService
 {
-    private const string OpenGlCacheEnvVar = "__GL_SHADER_DISK_CACHE_PATH";
+    public const string OpenGlCacheEnvVar = "__GL_SHADER_DISK_CACHE_PATH";
+    private readonly CacheMigrationOptions _options;
+
+    public CacheMigrationService(CacheMigrationOptions? options = null)
+    {
+        _options = options ?? new CacheMigrationOptions();
+    }
 
     public List<CacheItemModel> CreateDefaultItems()
     {
@@ -53,7 +65,8 @@ public sealed class CacheMigrationService
                 DefaultSystemPath = Path.Combine(userProfile, "AppData", "LocalLow", "NVIDIA"),
                 TargetSubfolderName = "LocalLow_NVIDIA",
                 IconData = "M12,22 C12,22 20,18 20,12 L20,5 L12,2 L4,5 L4,12 C4,18 12,22 12,22 Z M9,12 L11,14 L15,10",
-                ExpectedChildFolders = ["DXCache"]
+                ExpectedChildFolders = ["DXCache"],
+                RequiresLowIntegrity = true
             },
             new CacheItemModel
             {
@@ -164,17 +177,22 @@ public sealed class CacheMigrationService
 
     public void RefreshSingleItem(CacheItemModel item, string targetRoot)
     {
-        string desiredTarget = Path.Combine(Path.GetFullPath(targetRoot).TrimEnd('\\'), item.TargetSubfolderName);
+        string normalizedRoot = SafeNormalizeRoot(targetRoot);
+        string desiredTarget = Path.Combine(normalizedRoot, item.TargetSubfolderName);
         var excluded = item.ExcludedSiblingFoldersWhenSharedRoot.Length > 0
             ? new HashSet<string>(item.ExcludedSiblingFoldersWhenSharedRoot, StringComparer.OrdinalIgnoreCase)
             : null;
+
+        item.HasTargetOverlap = false;
+        item.VerificationSummary = "";
 
         if (!JunctionHelper.DirectoryExistsRaw(item.DefaultSystemPath))
         {
             item.State = CacheLinkState.NotCreatedYet;
             item.CurrentPhysicalPath = item.DefaultSystemPath;
-            item.StatusText = "Not created yet";
+            item.StatusText = "Not created yet (will pre-link on move)";
             item.SizeBytes = 0;
+            CheckTargetOverlap(item, desiredTarget);
             return;
         }
 
@@ -183,28 +201,39 @@ public sealed class CacheMigrationService
             string? actualTarget = JunctionHelper.GetJunctionTarget(item.DefaultSystemPath);
             item.CurrentPhysicalPath = actualTarget ?? item.DefaultSystemPath;
 
+            bool targetExists = !string.IsNullOrWhiteSpace(actualTarget) && Directory.Exists(actualTarget);
             bool isDesired = JunctionHelper.PathsEqual(actualTarget, desiredTarget);
-            bool isSharedLegacyRoot = item.Id == "local_nvidia" && JunctionHelper.PathsEqual(actualTarget, targetRoot);
+            bool isSharedLegacyRoot = item.Id == "local_nvidia" && JunctionHelper.PathsEqual(actualTarget, normalizedRoot);
+
+            if (!targetExists)
+            {
+                item.State = CacheLinkState.BrokenLink;
+                item.StatusText = $"BROKEN LINK -> {actualTarget ?? "<unresolvable>"} (target missing)";
+                item.VerificationSummary = "Target folder missing - run Relocate to repair junction";
+                item.SizeBytes = 0;
+                return;
+            }
 
             if (isDesired)
             {
                 item.State = CacheLinkState.LinkedToTarget;
                 item.StatusText = $"Linked -> {actualTarget}";
+                item.VerificationSummary = "Matches selected destination";
             }
             else if (isSharedLegacyRoot)
             {
-                item.State = CacheLinkState.LinkedToTarget;
-                item.StatusText = $"Linked -> {actualTarget} (Shared Root)";
+                item.State = CacheLinkState.LinkedSharedRoot;
+                item.StatusText = $"Shared Root -> {actualTarget} (isolate into {item.TargetSubfolderName})";
+                CheckTargetOverlap(item, desiredTarget);
             }
             else
             {
                 item.State = CacheLinkState.LinkedElsewhere;
-                item.StatusText = $"Linked -> {actualTarget}";
+                item.StatusText = $"Linked Elsewhere -> {actualTarget}";
+                CheckTargetOverlap(item, desiredTarget);
             }
 
-            item.SizeBytes = actualTarget != null && Directory.Exists(actualTarget)
-                ? ComputeDirectorySize(actualTarget, isSharedLegacyRoot ? excluded : null)
-                : 0;
+            item.SizeBytes = ComputeDirectorySize(actualTarget!, isSharedLegacyRoot ? excluded : null);
             return;
         }
 
@@ -214,18 +243,203 @@ public sealed class CacheMigrationService
         {
             item.State = CacheLinkState.LinkedElsewhere;
             item.CurrentPhysicalPath = childJunctionTarget;
-            item.StatusText = $"Subfolder Linked -> {childJunctionTarget}";
+            item.StatusText = $"Subfolder Linked -> {childJunctionTarget} (upgrade to parent link)";
             item.SizeBytes = ComputeDirectorySizeIncludingChildJunctions(item.DefaultSystemPath);
+            CheckTargetOverlap(item, desiredTarget);
             return;
         }
 
         item.State = CacheLinkState.LocalOnDefaultDrive;
         item.CurrentPhysicalPath = item.DefaultSystemPath;
-        item.StatusText = "On C: (Default)";
+        item.StatusText = "On C: (Default - not moved yet)";
         item.SizeBytes = ComputeDirectorySize(item.DefaultSystemPath, null);
+        CheckTargetOverlap(item, desiredTarget);
     }
 
-    public async Task MoveAndLinkSelectedAsync(
+    public Task<List<CacheVerificationResult>> VerifyAllAsync(
+        IEnumerable<CacheItemModel> items,
+        string targetRoot,
+        Action<string>? log = null)
+    {
+        return Task.Run(() =>
+        {
+            var results = new List<CacheVerificationResult>();
+            foreach (var item in items)
+            {
+                var res = VerifyItem(item, targetRoot, log);
+                results.Add(res);
+            }
+            return results;
+        });
+    }
+
+    public CacheVerificationResult VerifyItem(CacheItemModel item, string targetRoot, Action<string>? log = null)
+    {
+        string normalizedRoot = SafeNormalizeRoot(targetRoot);
+        string desiredTarget = Path.Combine(normalizedRoot, item.TargetSubfolderName);
+        RefreshSingleItem(item, normalizedRoot);
+
+        var warnings = new List<string>();
+        var errors = new List<string>();
+
+        string sysPath = Path.GetFullPath(item.DefaultSystemPath).TrimEnd('\\');
+        bool junctionExists = JunctionHelper.IsReparsePoint(sysPath);
+        string? actualTarget = junctionExists ? JunctionHelper.GetJunctionTarget(sysPath) : null;
+        bool targetMatchesDesired = junctionExists && JunctionHelper.PathsEqual(actualTarget, desiredTarget);
+        bool targetDirExists = !string.IsNullOrWhiteSpace(actualTarget) && Directory.Exists(actualTarget);
+        bool ioRedirectVerified = false;
+        bool envVarVerified = true;
+        bool integrityVerified = true;
+
+        if (item.State == CacheLinkState.BrokenLink)
+        {
+            errors.Add($"Junction points to missing target: {actualTarget ?? "<unknown>"}");
+        }
+        else if (junctionExists && targetDirExists)
+        {
+            ioRedirectVerified = JunctionHelper.VerifyJunctionRedirect(sysPath, actualTarget!, out string? ioErr);
+            if (!ioRedirectVerified)
+                errors.Add(ioErr ?? "Junction I/O redirect verification failed.");
+
+            if (!targetMatchesDesired)
+            {
+                warnings.Add(item.State == CacheLinkState.LinkedSharedRoot
+                    ? $"Linked to shared root ({actualTarget}) instead of dedicated subfolder ({desiredTarget})."
+                    : $"Linked to different path ({actualTarget}) instead of {desiredTarget}.");
+            }
+
+            if (item.SetsOpenGlEnvVar && _options.ManageEnvironmentVariables)
+            {
+                string expectedGl = Path.Combine(actualTarget!, "GLCache");
+                string? currentEnv = JunctionHelper.GetUserEnvironmentVariable(OpenGlCacheEnvVar);
+                if (!JunctionHelper.PathsEqual(currentEnv, expectedGl))
+                {
+                    envVarVerified = false;
+                    warnings.Add($"{OpenGlCacheEnvVar} is '{currentEnv ?? "<unset>"}' (expected '{expectedGl}').");
+                }
+            }
+
+            if (item.RequiresLowIntegrity && _options.ManageIntegrityLevels)
+            {
+                integrityVerified = JunctionHelper.HasLowIntegrityLevel(actualTarget!);
+                if (!integrityVerified)
+                    warnings.Add($"Target {actualTarget} is missing Low Mandatory Integrity Level ACL (sandboxed apps may fail to write).");
+            }
+        }
+        else if (item.State == CacheLinkState.LocalOnDefaultDrive)
+        {
+            warnings.Add("Still stored locally on default drive (not moved yet).");
+        }
+        else if (item.State == CacheLinkState.NotCreatedYet)
+        {
+            warnings.Add("Folder does not exist yet on default drive.");
+        }
+        else if (item.State == CacheLinkState.LinkedElsewhere)
+        {
+            warnings.Add($"Only a child subfolder is linked ({item.CurrentPhysicalPath}), not the parent folder.");
+        }
+
+        if (item.HasTargetOverlap)
+        {
+            long overlapBytes = ComputeDirectorySize(desiredTarget, null);
+            warnings.Add($"Destination {desiredTarget} already has {CacheItemModel.FormatBytes(overlapBytes)} of files (will be merged safely on move).");
+        }
+
+        bool isHealthy = item.State == CacheLinkState.LinkedToTarget
+                         && junctionExists
+                         && targetMatchesDesired
+                         && targetDirExists
+                         && ioRedirectVerified
+                         && errors.Count == 0;
+
+        if (isHealthy)
+        {
+            item.VerificationSummary = warnings.Count == 0
+                ? "Verified OK (junction + live I/O redirect)"
+                : $"Verified with note: {warnings[0]}";
+        }
+        else if (errors.Count > 0)
+        {
+            item.VerificationSummary = $"FAILED: {errors[0]}";
+        }
+        else if (warnings.Count > 0)
+        {
+            item.VerificationSummary = warnings[0];
+        }
+
+        log?.Invoke(isHealthy
+            ? $"[VERIFY OK] {item.DisplayName} -> {actualTarget}" + (warnings.Count > 0 ? $" (Note: {string.Join("; ", warnings)})" : "")
+            : $"[VERIFY {(errors.Count > 0 ? "FAIL" : "INFO")}] {item.DisplayName}: {string.Join("; ", errors.Concat(warnings))}");
+
+        return new CacheVerificationResult
+        {
+            ItemId = item.Id,
+            DisplayName = item.DisplayName,
+            State = item.State,
+            IsHealthy = isHealthy,
+            JunctionExists = junctionExists,
+            TargetMatchesDesired = targetMatchesDesired,
+            TargetDirectoryExists = targetDirExists,
+            IoRedirectVerified = ioRedirectVerified,
+            EnvVarVerified = envVarVerified,
+            IntegrityLevelVerified = integrityVerified,
+            ActualTarget = actualTarget,
+            DesiredTarget = desiredTarget,
+            Warnings = warnings,
+            Errors = errors
+        };
+    }
+
+    public List<MigrationPlanItem> PlanMigration(IReadOnlyList<CacheItemModel> selectedItems, string targetRoot)
+    {
+        ValidateTargetRoot(targetRoot, selectedItems, checkWritable: false);
+        string normalizedRoot = Path.GetFullPath(targetRoot).TrimEnd('\\');
+        var plan = new List<MigrationPlanItem>();
+
+        foreach (var item in selectedItems)
+        {
+            RefreshSingleItem(item, normalizedRoot);
+            string desiredTarget = Path.Combine(normalizedRoot, item.TargetSubfolderName);
+
+            (MigrationActionKind action, string summary) = item.State switch
+            {
+                CacheLinkState.LinkedToTarget => (
+                    MigrationActionKind.AlreadyMoved,
+                    $"Already moved to {desiredTarget} - will verify junction, I/O & env vars only"),
+                CacheLinkState.BrokenLink => (
+                    MigrationActionKind.RepairedBrokenLink,
+                    $"Broken link - will recreate target & repair junction -> {desiredTarget}"),
+                CacheLinkState.LinkedSharedRoot => (
+                    MigrationActionKind.Repointed,
+                    $"Shared root ({item.CurrentPhysicalPath}) - will isolate into {desiredTarget} ({item.SizeText})"),
+                CacheLinkState.LinkedElsewhere when JunctionHelper.IsReparsePoint(item.DefaultSystemPath) => (
+                    MigrationActionKind.Repointed,
+                    $"Linked elsewhere ({item.CurrentPhysicalPath}) - will copy ({item.SizeText}) & repoint -> {desiredTarget}"),
+                CacheLinkState.NotCreatedYet => (
+                    MigrationActionKind.CreatedLink,
+                    $"Not created yet - will pre-create {desiredTarget} & link"),
+                _ => (
+                    MigrationActionKind.Moved,
+                    $"Local on default drive ({item.SizeText}) - will copy, verify, atomically swap & link -> {desiredTarget}")
+            };
+
+            plan.Add(new MigrationPlanItem
+            {
+                ItemId = item.Id,
+                DisplayName = item.DisplayName,
+                CurrentState = item.State,
+                CurrentPhysicalPath = item.CurrentPhysicalPath,
+                DesiredTargetPath = desiredTarget,
+                PlannedAction = action,
+                Summary = summary,
+                HasTargetOverlap = item.HasTargetOverlap
+            });
+        }
+
+        return plan;
+    }
+
+    public async Task<MigrationBatchResult> MoveAndLinkSelectedAsync(
         IReadOnlyList<CacheItemModel> selectedItems,
         string targetRoot,
         Action<string> log,
@@ -233,36 +447,71 @@ public sealed class CacheMigrationService
     {
         ValidateTargetRoot(targetRoot, selectedItems);
 
-        await Task.Run(() =>
+        return await Task.Run(() =>
         {
             string normalizedRoot = Path.GetFullPath(targetRoot).TrimEnd('\\');
             Directory.CreateDirectory(normalizedRoot);
 
+            ValidateAvailableSpaceForMove(selectedItems, normalizedRoot);
+
+            var batch = new MigrationBatchResult();
             int total = selectedItems.Count;
+
             for (int i = 0; i < total; i++)
             {
                 var item = selectedItems[i];
-                double basePct = (double)i / total * 100.0;
-                progress.Report(basePct);
+                progress.Report((double)i / total * 100.0);
 
                 log($"--- [{i + 1}/{total}] {item.DisplayName} ---");
-                MigrateSingleItem(item, normalizedRoot, log);
-                RefreshSingleItem(item, normalizedRoot);
+                MigrationItemOutcome outcome;
+                try
+                {
+                    outcome = MigrateSingleItem(item, normalizedRoot, log);
+                }
+                catch (Exception ex)
+                {
+                    log($"ERROR [{item.DisplayName}]: {ex.Message}");
+                    outcome = new MigrationItemOutcome
+                    {
+                        ItemId = item.Id,
+                        DisplayName = item.DisplayName,
+                        Action = MigrationActionKind.Failed,
+                        TargetPath = Path.Combine(normalizedRoot, item.TargetSubfolderName),
+                        ErrorMessage = ex.Message
+                    };
+                }
 
+                RefreshSingleItem(item, normalizedRoot);
+                if (outcome.Verification != null && outcome.Succeeded)
+                {
+                    item.VerificationSummary = outcome.Action == MigrationActionKind.AlreadyMoved
+                        ? "Already moved - verified OK"
+                        : "Moved & verified OK (junction + I/O probe)";
+                }
+                else if (!outcome.Succeeded)
+                {
+                    item.VerificationSummary = $"FAILED: {outcome.ErrorMessage}";
+                }
+
+                batch.Outcomes.Add(outcome);
                 progress.Report((double)(i + 1) / total * 100.0);
             }
+
+            log($"=== Summary: {batch.ChangedCount} migrated, {batch.AlreadyDoneCount} already moved, {batch.FailedCount} failed ===");
+            return batch;
         });
     }
 
-    public async Task RestoreSelectedToDefaultAsync(
+    public async Task<MigrationBatchResult> RestoreSelectedToDefaultAsync(
         IReadOnlyList<CacheItemModel> selectedItems,
         string targetRoot,
         Action<string> log,
         IProgress<double> progress)
     {
-        await Task.Run(() =>
+        return await Task.Run(() =>
         {
-            string normalizedRoot = Path.GetFullPath(targetRoot).TrimEnd('\\');
+            string normalizedRoot = SafeNormalizeRoot(targetRoot);
+            var batch = new MigrationBatchResult();
             int total = selectedItems.Count;
 
             for (int i = 0; i < total; i++)
@@ -271,11 +520,31 @@ public sealed class CacheMigrationService
                 progress.Report((double)i / total * 100.0);
 
                 log($"--- [{i + 1}/{total}] Restoring {item.DisplayName} to default ---");
-                RestoreSingleItem(item, log);
-                RefreshSingleItem(item, normalizedRoot);
+                MigrationItemOutcome outcome;
+                try
+                {
+                    outcome = RestoreSingleItem(item, log);
+                }
+                catch (Exception ex)
+                {
+                    log($"ERROR restoring [{item.DisplayName}]: {ex.Message}");
+                    outcome = new MigrationItemOutcome
+                    {
+                        ItemId = item.Id,
+                        DisplayName = item.DisplayName,
+                        Action = MigrationActionKind.Failed,
+                        TargetPath = item.DefaultSystemPath,
+                        ErrorMessage = ex.Message
+                    };
+                }
 
+                RefreshSingleItem(item, normalizedRoot);
+                batch.Outcomes.Add(outcome);
                 progress.Report((double)(i + 1) / total * 100.0);
             }
+
+            log($"=== Restore Summary: {batch.ChangedCount} restored, {batch.AlreadyDoneCount} already local, {batch.FailedCount} failed ===");
+            return batch;
         });
     }
 
@@ -283,6 +552,7 @@ public sealed class CacheMigrationService
     {
         return await Task.Run(() =>
         {
+            RefreshSingleItem(otaItem, targetRoot);
             string physPath = otaItem.CurrentPhysicalPath;
             if (string.IsNullOrWhiteSpace(physPath) || !Directory.Exists(physPath))
             {
@@ -317,7 +587,7 @@ public sealed class CacheMigrationService
         });
     }
 
-    private static void ValidateTargetRoot(string targetRoot, IReadOnlyList<CacheItemModel> items)
+    public static void ValidateTargetRoot(string targetRoot, IReadOnlyList<CacheItemModel> items, bool checkWritable = true)
     {
         if (string.IsNullOrWhiteSpace(targetRoot))
             throw new InvalidOperationException("Please choose a destination folder first.");
@@ -326,6 +596,10 @@ public sealed class CacheMigrationService
         string? driveRoot = Path.GetPathRoot(fullRoot);
         if (string.IsNullOrWhiteSpace(driveRoot))
             throw new InvalidOperationException("Destination path must include a drive letter (e.g., D:\\NVIDIA_Cache).");
+
+        // Disallow targeting the bare drive root (e.g., D:\) to prevent accidental sibling collisions
+        if (JunctionHelper.PathsEqual(fullRoot, driveRoot))
+            throw new InvalidOperationException($"Destination must be a dedicated subfolder (e.g., {driveRoot}NVIDIA_Cache), not the bare drive root {driveRoot}.");
 
         var drive = new DriveInfo(driveRoot);
         if (!drive.IsReady)
@@ -340,100 +614,284 @@ public sealed class CacheMigrationService
             if (fullRoot.StartsWith(sysFull + "\\", StringComparison.OrdinalIgnoreCase) ||
                 JunctionHelper.PathsEqual(fullRoot, sysFull))
             {
-                throw new InvalidOperationException($"Destination cannot be inside the default NVIDIA cache folder ({sysFull}).");
+                throw new InvalidOperationException($"Destination cannot be inside the default cache folder ({sysFull}).");
             }
+        }
+
+        if (checkWritable && !JunctionHelper.IsDirectoryWritable(fullRoot, out string? writeErr))
+            throw new InvalidOperationException($"Destination folder '{fullRoot}' is not writable: {writeErr}");
+    }
+
+    private void ValidateAvailableSpaceForMove(IReadOnlyList<CacheItemModel> items, string normalizedRoot)
+    {
+        string? destDriveRoot = Path.GetPathRoot(normalizedRoot);
+        if (string.IsNullOrWhiteSpace(destDriveRoot))
+            return;
+
+        long bytesNeeded = 0;
+        foreach (var item in items)
+        {
+            RefreshSingleItem(item, normalizedRoot);
+            if (item.State == CacheLinkState.LinkedToTarget || item.State == CacheLinkState.NotCreatedYet || item.State == CacheLinkState.BrokenLink)
+                continue;
+
+            string? srcDriveRoot = Path.GetPathRoot(item.CurrentPhysicalPath);
+            // Only count cross-volume copies plus shared-root isolation copies
+            if (!JunctionHelper.PathsEqual(srcDriveRoot, destDriveRoot) || item.State == CacheLinkState.LinkedSharedRoot)
+                bytesNeeded += item.SizeBytes;
+        }
+
+        if (bytesNeeded <= 0)
+            return;
+
+        var destDrive = new DriveInfo(destDriveRoot);
+        const long safetyBufferBytes = 64L * 1024 * 1024; // 64 MB margin
+        if (destDrive.AvailableFreeSpace < bytesNeeded + safetyBufferBytes)
+        {
+            throw new IOException(
+                $"Insufficient free space on {destDriveRoot}: need ~{CacheItemModel.FormatBytes(bytesNeeded + safetyBufferBytes)}, " +
+                $"available {CacheItemModel.FormatBytes(destDrive.AvailableFreeSpace)}.");
         }
     }
 
-    private static void MigrateSingleItem(CacheItemModel item, string normalizedRoot, Action<string> log)
+    private MigrationItemOutcome MigrateSingleItem(CacheItemModel item, string normalizedRoot, Action<string> log)
     {
         string sysPath = Path.GetFullPath(item.DefaultSystemPath).TrimEnd('\\');
         string desiredTarget = Path.Combine(normalizedRoot, item.TargetSubfolderName);
-        Directory.CreateDirectory(desiredTarget);
 
         var excludedSet = item.ExcludedSiblingFoldersWhenSharedRoot.Length > 0
             ? new HashSet<string>(item.ExcludedSiblingFoldersWhenSharedRoot, StringComparer.OrdinalIgnoreCase)
             : null;
 
-        // Case 1: Already linked to exact desired subfolder
+        // Case 1: Already a reparse point at sysPath
         if (JunctionHelper.IsReparsePoint(sysPath))
         {
             string? currentTarget = JunctionHelper.GetJunctionTarget(sysPath);
+            bool targetWasMissing = string.IsNullOrWhiteSpace(currentTarget) || !Directory.Exists(currentTarget);
+
+            // 1a: Already linked to the exact desired subfolder
             if (JunctionHelper.PathsEqual(currentTarget, desiredTarget))
             {
+                Directory.CreateDirectory(desiredTarget);
                 EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
+                ApplyLowIntegrityIfNeeded(item, desiredTarget, log);
                 ApplyEnvVarsIfNeeded(item, desiredTarget, log);
-                log($"Already linked to {desiredTarget}. Verified OK.");
-                return;
+
+                var verify = VerifyItem(item, normalizedRoot, log);
+                if (!verify.IsHealthy)
+                    throw new IOException($"Post-check verification failed for already-linked junction: {string.Join("; ", verify.Errors)}");
+
+                MigrationActionKind kind = targetWasMissing
+                    ? MigrationActionKind.RepairedBrokenLink
+                    : MigrationActionKind.AlreadyMoved;
+
+                log(targetWasMissing
+                    ? $"Repaired missing target directory for {sysPath} -> {desiredTarget}. Verified OK."
+                    : $"Already moved to {desiredTarget}. Verified OK (junction + live I/O redirect).");
+
+                return new MigrationItemOutcome
+                {
+                    ItemId = item.Id,
+                    DisplayName = item.DisplayName,
+                    Action = kind,
+                    TargetPath = desiredTarget,
+                    Verification = verify
+                };
             }
 
-            // Linked to a different folder (or shared legacy root D:\NVIDIA_Cache)
-            if (!string.IsNullOrWhiteSpace(currentTarget) && Directory.Exists(currentTarget))
+            // 1b: Linked to a different path, shared legacy root, or broken target
+            Directory.CreateDirectory(desiredTarget);
+            var copyStats = new CopyStats();
+
+            if (!targetWasMissing && !string.IsNullOrWhiteSpace(currentTarget))
             {
                 bool isSharedRoot = JunctionHelper.PathsEqual(currentTarget, normalizedRoot);
                 var activeExclude = isSharedRoot ? excludedSet : null;
 
                 log($"Copying existing cache from {currentTarget} -> {desiredTarget}...");
-                CopyDirectoryPass(currentTarget, desiredTarget, activeExclude, overwrite: false);
+                CopyDirectoryWithStats(currentTarget, desiredTarget, activeExclude, copyStats);
 
-                LiveHandleUnlocker.UnlockDirectory(currentTarget, log, activeExclude);
+                if (copyStats.Failures > 0)
+                {
+                    LiveHandleUnlocker.UnlockDirectory(currentTarget, log, activeExclude);
+                    copyStats.Failures = 0;
+                    CopyDirectoryWithStats(currentTarget, desiredTarget, activeExclude, copyStats);
+                }
 
-                int failed = CopyDirectoryPass(currentTarget, desiredTarget, activeExclude, overwrite: false);
-                if (failed > 0)
-                    throw new IOException($"{failed} file(s) in {currentTarget} could not be copied because a system service still holds a lock.");
+                if (copyStats.Failures > 0)
+                    throw new IOException($"{copyStats.Failures} file(s) in {currentTarget} could not be copied because a process still holds a lock.");
 
-                JunctionHelper.RemoveJunctionOnly(sysPath);
-                JunctionHelper.CreateJunction(sysPath, desiredTarget);
-                log($"Updated junction: {sysPath} -> {desiredTarget}");
+                VerifySourcePresentAtDestination(currentTarget, desiredTarget, activeExclude, resolveChildJunctions: false);
+                log($"Verified copied files ({copyStats.FilesCopied} copied, {copyStats.FilesSkippedIdentical} already identical, {copyStats.FilesPreservedNewerAtTarget} newer kept at destination).");
 
-                CleanupMigratedSource(currentTarget, activeExclude, log);
+                RepointJunctionWithRollback(sysPath, currentTarget, desiredTarget, log);
+
+                EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
+                ApplyLowIntegrityIfNeeded(item, desiredTarget, log);
+                ApplyEnvVarsIfNeeded(item, desiredTarget, log);
+
+                var verify = VerifyItem(item, normalizedRoot, log);
+                if (!verify.IsHealthy)
+                {
+                    // Roll back junction to previous target
+                    TryRestoreOldJunction(sysPath, currentTarget, log);
+                    throw new IOException($"Post-repoint verification failed: {string.Join("; ", verify.Errors)}");
+                }
+
+                // Only clean up old source after new link is verified, and never clean a drive root
+                if (!IsBareDriveRoot(currentTarget))
+                    CleanupMigratedSource(currentTarget, activeExclude, log);
+
+                return new MigrationItemOutcome
+                {
+                    ItemId = item.Id,
+                    DisplayName = item.DisplayName,
+                    Action = MigrationActionKind.Repointed,
+                    FilesCopied = copyStats.FilesCopied,
+                    FilesSkippedIdentical = copyStats.FilesSkippedIdentical,
+                    FilesPreservedNewerAtTarget = copyStats.FilesPreservedNewerAtTarget,
+                    BytesCopied = copyStats.BytesCopied,
+                    TargetPath = desiredTarget,
+                    Verification = verify
+                };
             }
             else
             {
+                // Broken link pointing to missing non-desired target -> repair directly to desiredTarget
                 JunctionHelper.RemoveJunctionOnly(sysPath);
                 JunctionHelper.CreateJunction(sysPath, desiredTarget);
-                log($"Repaired junction: {sysPath} -> {desiredTarget}");
-            }
+                EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
+                ApplyLowIntegrityIfNeeded(item, desiredTarget, log);
+                ApplyEnvVarsIfNeeded(item, desiredTarget, log);
 
-            EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
-            ApplyEnvVarsIfNeeded(item, desiredTarget, log);
-            return;
+                var verify = VerifyItem(item, normalizedRoot, log);
+                if (!verify.IsHealthy)
+                    throw new IOException($"Post-repair verification failed: {string.Join("; ", verify.Errors)}");
+
+                log($"Repaired broken junction: {sysPath} -> {desiredTarget}. Verified OK.");
+                return new MigrationItemOutcome
+                {
+                    ItemId = item.Id,
+                    DisplayName = item.DisplayName,
+                    Action = MigrationActionKind.RepairedBrokenLink,
+                    TargetPath = desiredTarget,
+                    Verification = verify
+                };
+            }
         }
 
         // Case 2: Path does not exist yet on C:
         if (!JunctionHelper.DirectoryExistsRaw(sysPath))
         {
+            Directory.CreateDirectory(desiredTarget);
             EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
+            ApplyLowIntegrityIfNeeded(item, desiredTarget, log);
             JunctionHelper.CreateJunction(sysPath, desiredTarget);
             ApplyEnvVarsIfNeeded(item, desiredTarget, log);
-            log($"Created junction: {sysPath} -> {desiredTarget}");
-            return;
+
+            var verify = VerifyItem(item, normalizedRoot, log);
+            if (!verify.IsHealthy)
+                throw new IOException($"Post-link verification failed: {string.Join("; ", verify.Errors)}");
+
+            log($"Created & verified junction: {sysPath} -> {desiredTarget}");
+            return new MigrationItemOutcome
+            {
+                ItemId = item.Id,
+                DisplayName = item.DisplayName,
+                Action = MigrationActionKind.CreatedLink,
+                TargetPath = desiredTarget,
+                Verification = verify
+            };
         }
 
         // Case 3: Real directory on C: (possibly containing child junctions like LocalLow\NVIDIA\DXCache)
+        Directory.CreateDirectory(desiredTarget);
         var childJunctionTargets = GetChildJunctionTargets(sysPath);
+        var stats = new CopyStats();
 
         log($"Copying cache files from {sysPath} -> {desiredTarget}...");
-        CopyDirectoryResolvingChildJunctions(sysPath, desiredTarget);
+        CopyDirectoryResolvingChildJunctionsWithStats(sysPath, desiredTarget, stats);
 
-        LiveHandleUnlocker.UnlockDirectory(sysPath, log);
-        foreach (string childTarget in childJunctionTargets)
+        if (stats.Failures > 0)
         {
-            if (!JunctionHelper.PathsEqual(childTarget, desiredTarget))
-                LiveHandleUnlocker.UnlockDirectory(childTarget, log);
+            LiveHandleUnlocker.UnlockDirectory(sysPath, log);
+            foreach (string childTarget in childJunctionTargets)
+            {
+                if (!JunctionHelper.PathsEqual(childTarget, desiredTarget))
+                    LiveHandleUnlocker.UnlockDirectory(childTarget, log);
+            }
+
+            stats.Failures = 0;
+            CopyDirectoryResolvingChildJunctionsWithStats(sysPath, desiredTarget, stats);
         }
 
-        int secondPassFailures = CopyDirectoryResolvingChildJunctions(sysPath, desiredTarget);
-        if (secondPassFailures > 0)
-            throw new IOException($"{secondPassFailures} file(s) in {sysPath} are still locked and could not be migrated.");
+        if (stats.Failures > 0)
+            throw new IOException($"{stats.Failures} file(s) in {sysPath} are still locked and could not be copied.");
 
-        JunctionHelper.SafeDeleteRealDirectory(sysPath);
-        JunctionHelper.CreateJunction(sysPath, desiredTarget);
-        log($"Moved & linked: {sysPath} -> {desiredTarget}");
+        // Verify every single file from source is intact at destination BEFORE touching sysPath
+        VerifySourcePresentAtDestination(sysPath, desiredTarget, null, resolveChildJunctions: true);
+        log($"Pre-swap file verification passed ({stats.FilesCopied} copied, {stats.FilesSkippedIdentical} identical, {stats.FilesPreservedNewerAtTarget} newer kept at destination).");
+
+        // Atomic swap: move sysPath -> backupPath on the same NTFS volume, then link & verify, with rollback on any error
+        string backupPath = $"{sysPath}.nvcm_backup_{Guid.NewGuid():N}"[..Math.Min(sysPath.Length + 21, 240)];
+        MoveDirectoryAsideWithUnlockRetry(sysPath, backupPath, log);
+
+        CacheVerificationResult postVerify;
+        try
+        {
+            JunctionHelper.CreateJunction(sysPath, desiredTarget);
+            EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
+            ApplyLowIntegrityIfNeeded(item, desiredTarget, log);
+
+            postVerify = VerifyItem(item, normalizedRoot, log);
+            if (!postVerify.IsHealthy)
+                throw new IOException($"Post-swap verification failed: {string.Join("; ", postVerify.Errors)}");
+        }
+        catch
+        {
+            // Roll back completely so the user never loses their original folder
+            try
+            {
+                if (JunctionHelper.IsReparsePoint(sysPath))
+                    JunctionHelper.RemoveJunctionOnly(sysPath);
+                if (!JunctionHelper.DirectoryExistsRaw(sysPath) && Directory.Exists(backupPath))
+                {
+                    Directory.Move(backupPath, sysPath);
+                    log($"Rolled back original folder to {sysPath}.");
+                }
+            }
+            catch (Exception rbEx)
+            {
+                log($"CRITICAL: Rollback of {backupPath} -> {sysPath} failed: {rbEx.Message}");
+            }
+            throw;
+        }
+
+        ApplyEnvVarsIfNeeded(item, desiredTarget, log);
+        log($"Moved & verified: {sysPath} -> {desiredTarget}");
+
+        // Clean up backup folder now that junction is live and verified
+        try
+        {
+            JunctionHelper.SafeDeleteRealDirectory(backupPath);
+        }
+        catch (Exception cleanEx)
+        {
+            // Try unlocking backup folder once, then log non-fatal note
+            try
+            {
+                LiveHandleUnlocker.UnlockDirectory(backupPath, log);
+                JunctionHelper.SafeDeleteRealDirectory(backupPath);
+            }
+            catch
+            {
+                log($"Note: Junction is live & verified, but temporary backup {backupPath} could not be removed yet ({cleanEx.Message}).");
+            }
+        }
 
         foreach (string childTarget in childJunctionTargets)
         {
-            if (!JunctionHelper.PathsEqual(childTarget, desiredTarget) && Directory.Exists(childTarget))
+            if (!JunctionHelper.PathsEqual(childTarget, desiredTarget) && Directory.Exists(childTarget) && !IsBareDriveRoot(childTarget))
             {
                 try
                 {
@@ -447,23 +905,40 @@ public sealed class CacheMigrationService
             }
         }
 
-        EnsureExpectedSubfolders(desiredTarget, item.ExpectedChildFolders);
-        ApplyEnvVarsIfNeeded(item, desiredTarget, log);
+        return new MigrationItemOutcome
+        {
+            ItemId = item.Id,
+            DisplayName = item.DisplayName,
+            Action = MigrationActionKind.Moved,
+            FilesCopied = stats.FilesCopied,
+            FilesSkippedIdentical = stats.FilesSkippedIdentical,
+            FilesPreservedNewerAtTarget = stats.FilesPreservedNewerAtTarget,
+            BytesCopied = stats.BytesCopied,
+            TargetPath = desiredTarget,
+            Verification = postVerify
+        };
     }
 
-    private static void RestoreSingleItem(CacheItemModel item, Action<string> log)
+    private MigrationItemOutcome RestoreSingleItem(CacheItemModel item, Action<string> log)
     {
         string sysPath = Path.GetFullPath(item.DefaultSystemPath).TrimEnd('\\');
         if (!JunctionHelper.IsReparsePoint(sysPath))
         {
-            log($"{sysPath} is already a normal local folder on C:.");
-            if (item.SetsOpenGlEnvVar)
+            log($"{sysPath} is already a normal local folder.");
+            if (item.SetsOpenGlEnvVar && _options.ManageEnvironmentVariables)
                 JunctionHelper.SetUserEnvironmentVariableAndBroadcast(OpenGlCacheEnvVar, null);
-            return;
+
+            return new MigrationItemOutcome
+            {
+                ItemId = item.Id,
+                DisplayName = item.DisplayName,
+                Action = MigrationActionKind.AlreadyLocal,
+                TargetPath = sysPath
+            };
         }
 
         string? currentTarget = JunctionHelper.GetJunctionTarget(sysPath);
-        string stagingPath = sysPath + "_restore_tmp";
+        string stagingPath = $"{sysPath}.nvcm_restore_{Guid.NewGuid():N}"[..Math.Min(sysPath.Length + 22, 240)];
         if (JunctionHelper.DirectoryExistsRaw(stagingPath))
             JunctionHelper.SafeDeleteRealDirectory(stagingPath);
 
@@ -473,28 +948,159 @@ public sealed class CacheMigrationService
             ? new HashSet<string>(item.ExcludedSiblingFoldersWhenSharedRoot, StringComparer.OrdinalIgnoreCase)
             : null;
 
-        if (!string.IsNullOrWhiteSpace(currentTarget) && Directory.Exists(currentTarget))
-        {
-            log($"Copying cache back from {currentTarget} -> C: ...");
-            CopyDirectoryPass(currentTarget, stagingPath, excludedSet, overwrite: false);
-            LiveHandleUnlocker.UnlockDirectory(currentTarget, log, excludedSet);
+        var stats = new CopyStats();
+        bool sourceExisted = !string.IsNullOrWhiteSpace(currentTarget) && Directory.Exists(currentTarget);
 
-            int failed = CopyDirectoryPass(currentTarget, stagingPath, excludedSet, overwrite: false);
-            if (failed > 0)
-                throw new IOException($"{failed} file(s) in {currentTarget} could not be copied back to C:.");
+        try
+        {
+            if (sourceExisted)
+            {
+                // Verify enough free space on the restore drive
+                string? restoreDriveRoot = Path.GetPathRoot(sysPath);
+                if (!string.IsNullOrWhiteSpace(restoreDriveRoot))
+                {
+                    long bytesNeeded = ComputeDirectorySize(currentTarget!, excludedSet);
+                    var restoreDrive = new DriveInfo(restoreDriveRoot);
+                    const long margin = 64L * 1024 * 1024;
+                    if (restoreDrive.AvailableFreeSpace < bytesNeeded + margin)
+                    {
+                        throw new IOException(
+                            $"Insufficient free space on {restoreDriveRoot} to restore: need ~{CacheItemModel.FormatBytes(bytesNeeded + margin)}, " +
+                            $"available {CacheItemModel.FormatBytes(restoreDrive.AvailableFreeSpace)}.");
+                    }
+                }
+
+                log($"Copying cache back from {currentTarget} -> {sysPath}...");
+                CopyDirectoryWithStats(currentTarget!, stagingPath, excludedSet, stats);
+
+                if (stats.Failures > 0)
+                {
+                    LiveHandleUnlocker.UnlockDirectory(currentTarget!, log, excludedSet);
+                    stats.Failures = 0;
+                    CopyDirectoryWithStats(currentTarget!, stagingPath, excludedSet, stats);
+                }
+
+                if (stats.Failures > 0)
+                    throw new IOException($"{stats.Failures} file(s) in {currentTarget} could not be copied back.");
+
+                VerifySourcePresentAtDestination(currentTarget!, stagingPath, excludedSet, resolveChildJunctions: false);
+            }
+
+            // Atomic swap back with rollback if Directory.Move fails
+            JunctionHelper.RemoveJunctionOnly(sysPath);
+            try
+            {
+                Directory.Move(stagingPath, sysPath);
+            }
+            catch
+            {
+                if (!JunctionHelper.DirectoryExistsRaw(sysPath) && !string.IsNullOrWhiteSpace(currentTarget))
+                {
+                    try
+                    {
+                        JunctionHelper.CreateJunction(sysPath, currentTarget);
+                        log($"Rolled back junction {sysPath} -> {currentTarget}.");
+                    }
+                    catch { }
+                }
+                throw;
+            }
+        }
+        catch
+        {
+            try
+            {
+                if (Directory.Exists(stagingPath))
+                    JunctionHelper.SafeDeleteRealDirectory(stagingPath);
+            }
+            catch { }
+            throw;
         }
 
-        JunctionHelper.RemoveJunctionOnly(sysPath);
-        Directory.Move(stagingPath, sysPath);
         EnsureExpectedSubfolders(sysPath, item.ExpectedChildFolders);
+        ApplyLowIntegrityIfNeeded(item, sysPath, log);
 
-        if (item.SetsOpenGlEnvVar)
+        if (JunctionHelper.IsReparsePoint(sysPath) || !Directory.Exists(sysPath))
+            throw new IOException($"Restore verification failed: {sysPath} is not a local directory.");
+
+        if (item.SetsOpenGlEnvVar && _options.ManageEnvironmentVariables)
             JunctionHelper.SetUserEnvironmentVariableAndBroadcast(OpenGlCacheEnvVar, null);
 
-        if (!string.IsNullOrWhiteSpace(currentTarget) && Directory.Exists(currentTarget))
-            CleanupMigratedSource(currentTarget, excludedSet, log);
+        if (sourceExisted && !IsBareDriveRoot(currentTarget!))
+            CleanupMigratedSource(currentTarget!, excludedSet, log);
 
-        log($"Restored {sysPath} to local folder on C:.");
+        log($"Restored & verified {sysPath} as a local folder ({stats.FilesCopied} file(s) restored).");
+        return new MigrationItemOutcome
+        {
+            ItemId = item.Id,
+            DisplayName = item.DisplayName,
+            Action = MigrationActionKind.Restored,
+            FilesCopied = stats.FilesCopied,
+            BytesCopied = stats.BytesCopied,
+            TargetPath = sysPath
+        };
+    }
+
+    private static void RepointJunctionWithRollback(string sysPath, string previousTarget, string newTarget, Action<string> log)
+    {
+        JunctionHelper.RemoveJunctionOnly(sysPath);
+        try
+        {
+            JunctionHelper.CreateJunction(sysPath, newTarget);
+            log($"Updated junction: {sysPath} -> {newTarget}");
+        }
+        catch
+        {
+            TryRestoreOldJunction(sysPath, previousTarget, log);
+            throw;
+        }
+    }
+
+    private static void TryRestoreOldJunction(string sysPath, string previousTarget, Action<string> log)
+    {
+        try
+        {
+            if (JunctionHelper.IsReparsePoint(sysPath))
+                JunctionHelper.RemoveJunctionOnly(sysPath);
+            if (!JunctionHelper.DirectoryExistsRaw(sysPath))
+            {
+                JunctionHelper.CreateJunction(sysPath, previousTarget);
+                log($"Rolled back junction to previous target: {sysPath} -> {previousTarget}");
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"CRITICAL: Could not roll back junction {sysPath} -> {previousTarget}: {ex.Message}");
+        }
+    }
+
+    private static void MoveDirectoryAsideWithUnlockRetry(string sysPath, string backupPath, Action<string> log)
+    {
+        try
+        {
+            Directory.Move(sysPath, backupPath);
+            return;
+        }
+        catch (Exception firstEx) when (firstEx is IOException or UnauthorizedAccessException)
+        {
+            log($"Source folder busy during atomic swap ({firstEx.Message}). Releasing directory/file handles and retrying...");
+            LiveHandleUnlocker.UnlockDirectory(sysPath, log);
+            Thread.Sleep(150);
+            Directory.Move(sysPath, backupPath);
+        }
+    }
+
+    private void CheckTargetOverlap(CacheItemModel item, string desiredTarget)
+    {
+        if (!Directory.Exists(desiredTarget))
+            return;
+
+        long existingBytes = ComputeDirectorySize(desiredTarget, null);
+        if (existingBytes > 0)
+        {
+            item.HasTargetOverlap = true;
+            item.VerificationSummary = $"Destination already has {CacheItemModel.FormatBytes(existingBytes)} (safe merge on move)";
+        }
     }
 
     private static void EnsureExpectedSubfolders(string baseDir, string[] childNames)
@@ -504,22 +1110,34 @@ public sealed class CacheMigrationService
             Directory.CreateDirectory(Path.Combine(baseDir, child));
     }
 
-    private static void ApplyEnvVarsIfNeeded(CacheItemModel item, string desiredTarget, Action<string> log)
+    private void ApplyLowIntegrityIfNeeded(CacheItemModel item, string targetDir, Action<string> log)
     {
-        if (!item.SetsOpenGlEnvVar)
+        if (!item.RequiresLowIntegrity || !_options.ManageIntegrityLevels)
+            return;
+
+        JunctionHelper.EnsureLowIntegrityLevel(targetDir, log);
+    }
+
+    private void ApplyEnvVarsIfNeeded(CacheItemModel item, string desiredTarget, Action<string> log)
+    {
+        if (!item.SetsOpenGlEnvVar || !_options.ManageEnvironmentVariables)
             return;
 
         string glPath = Path.Combine(desiredTarget, "GLCache");
         Directory.CreateDirectory(glPath);
-        JunctionHelper.SetUserEnvironmentVariableAndBroadcast(OpenGlCacheEnvVar, glPath);
-        log($"Updated {OpenGlCacheEnvVar} = {glPath}");
+        string? current = JunctionHelper.GetUserEnvironmentVariable(OpenGlCacheEnvVar);
+        if (!JunctionHelper.PathsEqual(current, glPath))
+        {
+            JunctionHelper.SetUserEnvironmentVariableAndBroadcast(OpenGlCacheEnvVar, glPath);
+            log($"Updated {OpenGlCacheEnvVar} = {glPath}");
+        }
     }
 
     private static void CleanupMigratedSource(string sourceDir, HashSet<string>? excludedTopSubdirs, Action<string> log)
     {
         try
         {
-            if (!Directory.Exists(sourceDir))
+            if (!Directory.Exists(sourceDir) || IsBareDriveRoot(sourceDir))
                 return;
 
             if (excludedTopSubdirs is { Count: > 0 })
@@ -551,37 +1169,66 @@ public sealed class CacheMigrationService
         }
     }
 
-    /// <summary>
-    /// Copies files from sourceDir to destDir, returning count of files that failed to copy.
-    /// </summary>
-    private static int CopyDirectoryPass(
+    private sealed class CopyStats
+    {
+        public int FilesCopied;
+        public int FilesSkippedIdentical;
+        public int FilesPreservedNewerAtTarget;
+        public long BytesCopied;
+        public int Failures;
+    }
+
+    private static void CopySingleFileSmart(string srcFile, string destFile, CopyStats stats)
+    {
+        try
+        {
+            var srcInfo = new FileInfo(srcFile);
+            if (File.Exists(destFile))
+            {
+                var dstInfo = new FileInfo(destFile);
+                double diffSec = Math.Abs((srcInfo.LastWriteTimeUtc - dstInfo.LastWriteTimeUtc).TotalSeconds);
+
+                if (srcInfo.Length == dstInfo.Length && diffSec <= 2.0)
+                {
+                    stats.FilesSkippedIdentical++;
+                    return;
+                }
+
+                // Preserve strictly newer file already present at destination during a merge
+                if (dstInfo.LastWriteTimeUtc > srcInfo.LastWriteTimeUtc.AddSeconds(2.0))
+                {
+                    stats.FilesPreservedNewerAtTarget++;
+                    return;
+                }
+
+                if (dstInfo.Attributes.HasFlag(FileAttributes.ReadOnly))
+                    File.SetAttributes(destFile, dstInfo.Attributes & ~FileAttributes.ReadOnly);
+            }
+
+            File.Copy(srcFile, destFile, overwrite: true);
+            try { File.SetLastWriteTimeUtc(destFile, srcInfo.LastWriteTimeUtc); } catch { }
+            stats.FilesCopied++;
+            stats.BytesCopied += srcInfo.Length;
+        }
+        catch
+        {
+            stats.Failures++;
+        }
+    }
+
+    private static void CopyDirectoryWithStats(
         string sourceDir,
         string destDir,
         HashSet<string>? excludedTopSubdirs,
-        bool overwrite,
+        CopyStats stats,
         bool isRoot = true)
     {
-        int failures = 0;
         Directory.CreateDirectory(destDir);
 
         foreach (string file in Directory.GetFiles(sourceDir))
         {
             string destFile = Path.Combine(destDir, Path.GetFileName(file));
-            try
-            {
-                if (!overwrite && File.Exists(destFile))
-                {
-                    var srcInfo = new FileInfo(file);
-                    var dstInfo = new FileInfo(destFile);
-                    if (srcInfo.Length == dstInfo.Length)
-                        continue;
-                }
-                File.Copy(file, destFile, overwrite: true);
-            }
-            catch
-            {
-                failures++;
-            }
+            CopySingleFileSmart(file, destFile, stats);
         }
 
         foreach (string subDir in Directory.GetDirectories(sourceDir))
@@ -593,35 +1240,21 @@ public sealed class CacheMigrationService
             if (JunctionHelper.IsReparsePoint(subDir))
                 continue;
 
-            failures += CopyDirectoryPass(subDir, Path.Combine(destDir, dirName), null, overwrite, isRoot: false);
+            CopyDirectoryWithStats(subDir, Path.Combine(destDir, dirName), null, stats, isRoot: false);
         }
-
-        return failures;
     }
 
-    private static int CopyDirectoryResolvingChildJunctions(string sourceDir, string destDir)
+    private static void CopyDirectoryResolvingChildJunctionsWithStats(
+        string sourceDir,
+        string destDir,
+        CopyStats stats)
     {
-        int failures = 0;
         Directory.CreateDirectory(destDir);
 
         foreach (string file in Directory.GetFiles(sourceDir))
         {
             string destFile = Path.Combine(destDir, Path.GetFileName(file));
-            try
-            {
-                if (File.Exists(destFile))
-                {
-                    var s = new FileInfo(file);
-                    var d = new FileInfo(destFile);
-                    if (s.Length == d.Length)
-                        continue;
-                }
-                File.Copy(file, destFile, overwrite: true);
-            }
-            catch
-            {
-                failures++;
-            }
+            CopySingleFileSmart(file, destFile, stats);
         }
 
         foreach (string subDir in Directory.GetDirectories(sourceDir))
@@ -634,16 +1267,91 @@ public sealed class CacheMigrationService
                 string? target = JunctionHelper.GetJunctionTarget(subDir);
                 if (!string.IsNullOrWhiteSpace(target) && Directory.Exists(target) && !JunctionHelper.PathsEqual(target, nextDest))
                 {
-                    failures += CopyDirectoryPass(target, nextDest, null, overwrite: false);
+                    CopyDirectoryWithStats(target, nextDest, null, stats, isRoot: false);
                 }
             }
             else
             {
-                failures += CopyDirectoryResolvingChildJunctions(subDir, nextDest);
+                CopyDirectoryResolvingChildJunctionsWithStats(subDir, nextDest, stats);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Walks sourceDir and verifies every source file exists at destDir with either matching length
+    /// or a strictly newer timestamp at destDir (safe merge). Throws IOException if any file is missing or incomplete.
+    /// </summary>
+    private static void VerifySourcePresentAtDestination(
+        string sourceDir,
+        string destDir,
+        HashSet<string>? excludedTopSubdirs,
+        bool resolveChildJunctions,
+        bool isRoot = true)
+    {
+        foreach (string file in Directory.GetFiles(sourceDir))
+        {
+            string destFile = Path.Combine(destDir, Path.GetFileName(file));
+            if (!File.Exists(destFile))
+                throw new IOException($"Copy verification failed: missing destination file '{destFile}'.");
+
+            var srcInfo = new FileInfo(file);
+            var dstInfo = new FileInfo(destFile);
+            bool sizeMatches = srcInfo.Length == dstInfo.Length;
+            bool destIsNewer = dstInfo.LastWriteTimeUtc > srcInfo.LastWriteTimeUtc.AddSeconds(2.0);
+            if (!sizeMatches && !destIsNewer)
+            {
+                throw new IOException(
+                    $"Copy verification failed: size mismatch for '{destFile}' (source {srcInfo.Length} B vs dest {dstInfo.Length} B).");
             }
         }
 
-        return failures;
+        foreach (string subDir in Directory.GetDirectories(sourceDir))
+        {
+            string dirName = Path.GetFileName(subDir);
+            if (isRoot && excludedTopSubdirs != null && excludedTopSubdirs.Contains(dirName))
+                continue;
+
+            string nextDest = Path.Combine(destDir, dirName);
+            if (JunctionHelper.IsReparsePoint(subDir))
+            {
+                if (!resolveChildJunctions)
+                    continue;
+
+                string? target = JunctionHelper.GetJunctionTarget(subDir);
+                if (!string.IsNullOrWhiteSpace(target) && Directory.Exists(target) && !JunctionHelper.PathsEqual(target, nextDest))
+                    VerifySourcePresentAtDestination(target, nextDest, null, resolveChildJunctions: false, isRoot: false);
+            }
+            else
+            {
+                VerifySourcePresentAtDestination(subDir, nextDest, null, resolveChildJunctions, isRoot: false);
+            }
+        }
+    }
+
+    private static bool IsBareDriveRoot(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path).TrimEnd('\\');
+            string? root = Path.GetPathRoot(full);
+            return !string.IsNullOrWhiteSpace(root) && JunctionHelper.PathsEqual(full, root);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string SafeNormalizeRoot(string targetRoot)
+    {
+        try
+        {
+            return Path.GetFullPath(string.IsNullOrWhiteSpace(targetRoot) ? @"D:\NVIDIA_Cache" : targetRoot).TrimEnd('\\');
+        }
+        catch
+        {
+            return @"D:\NVIDIA_Cache";
+        }
     }
 
     private static string? FindFirstChildJunctionTarget(string dirPath)

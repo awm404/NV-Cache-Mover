@@ -56,14 +56,30 @@ public static class JunctionHelper
                 return null;
 
             var di = new DirectoryInfo(path);
-            if (!string.IsNullOrWhiteSpace(di.LinkTarget))
+            string? raw = di.LinkTarget;
+
+            if (string.IsNullOrWhiteSpace(raw))
             {
-                string raw = di.LinkTarget;
-                if (raw.StartsWith(@"\??\", StringComparison.Ordinal))
-                    raw = raw[4..];
-                return Path.GetFullPath(raw).TrimEnd('\\');
+                var resolved = di.ResolveLinkTarget(returnFinalTarget: false);
+                raw = resolved?.FullName;
             }
-            return null;
+
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+
+            if (raw.StartsWith(@"\??\", StringComparison.Ordinal))
+                raw = raw[4..];
+            else if (raw.StartsWith(@"\\?\", StringComparison.Ordinal))
+                raw = raw[4..];
+
+            if (!Path.IsPathRooted(raw))
+            {
+                string? parent = Path.GetDirectoryName(Path.GetFullPath(path).TrimEnd('\\'));
+                if (!string.IsNullOrEmpty(parent))
+                    return Path.GetFullPath(raw, parent).TrimEnd('\\');
+            }
+
+            return Path.GetFullPath(raw).TrimEnd('\\');
         }
         catch
         {
@@ -96,11 +112,95 @@ public static class JunctionHelper
         };
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to launch cmd.exe for mklink.");
-        string stdErr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(10000);
+        Task<string> stdOutTask = proc.StandardOutput.ReadToEndAsync();
+        Task<string> stdErrTask = proc.StandardError.ReadToEndAsync();
+
+        if (!proc.WaitForExit(10000))
+        {
+            try { proc.Kill(); } catch { }
+            throw new IOException($"mklink /J timed out while linking {fullJunction} -> {fullTarget}");
+        }
+
+        string stdErr = stdErrTask.GetAwaiter().GetResult().Trim();
+        string stdOut = stdOutTask.GetAwaiter().GetResult().Trim();
 
         if (proc.ExitCode != 0 || !IsReparsePoint(fullJunction))
-            throw new IOException($"mklink /J failed ({proc.ExitCode}): {stdErr.Trim()}");
+            throw new IOException($"mklink /J failed ({proc.ExitCode}): {(string.IsNullOrWhiteSpace(stdErr) ? stdOut : stdErr)}");
+
+        string? actualTarget = GetJunctionTarget(fullJunction);
+        if (!PathsEqual(actualTarget, fullTarget))
+            throw new IOException($"Junction created at {fullJunction} points to unexpected target '{actualTarget}' instead of '{fullTarget}'.");
+    }
+
+    /// <summary>
+    /// Verifies that junctionPath is a live NTFS junction resolving to expectedTarget
+    /// AND that a real write through junctionPath physically lands inside expectedTarget.
+    /// </summary>
+    public static bool VerifyJunctionRedirect(string junctionPath, string expectedTarget, out string? failureReason)
+    {
+        failureReason = null;
+        string fullJunction = Path.GetFullPath(junctionPath).TrimEnd('\\');
+        string fullTarget = Path.GetFullPath(expectedTarget).TrimEnd('\\');
+
+        if (!DirectoryExistsRaw(fullJunction))
+        {
+            failureReason = $"Junction path does not exist: {fullJunction}";
+            return false;
+        }
+
+        if (!IsReparsePoint(fullJunction))
+        {
+            failureReason = $"Path is a normal directory, not a junction: {fullJunction}";
+            return false;
+        }
+
+        string? actualTarget = GetJunctionTarget(fullJunction);
+        if (!PathsEqual(actualTarget, fullTarget))
+        {
+            failureReason = $"Junction points to '{actualTarget ?? "<unknown>"}' instead of '{fullTarget}'.";
+            return false;
+        }
+
+        if (!Directory.Exists(fullTarget))
+        {
+            failureReason = $"Junction target directory does not exist: {fullTarget}";
+            return false;
+        }
+
+        string probeName = $".nvcm_probe_{Guid.NewGuid():N}.tmp";
+        string probeViaJunction = Path.Combine(fullJunction, probeName);
+        string probeAtTarget = Path.Combine(fullTarget, probeName);
+        string token = $"nvcm-{Guid.NewGuid():N}";
+
+        try
+        {
+            File.WriteAllText(probeViaJunction, token);
+
+            if (!File.Exists(probeAtTarget))
+            {
+                failureReason = $"Write through junction ({fullJunction}) did not appear at target ({fullTarget}).";
+                return false;
+            }
+
+            string readBack = File.ReadAllText(probeAtTarget);
+            if (!string.Equals(readBack, token, StringComparison.Ordinal))
+            {
+                failureReason = $"Probe content mismatch between junction and target.";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"Live I/O redirect probe failed: {ex.Message}";
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(probeViaJunction)) File.Delete(probeViaJunction); } catch { }
+            try { if (File.Exists(probeAtTarget)) File.Delete(probeAtTarget); } catch { }
+        }
     }
 
     public static void RemoveJunctionOnly(string junctionPath)
@@ -147,6 +247,127 @@ public static class JunctionHelper
         Directory.Delete(full, recursive: false);
     }
 
+    public static bool EnsureLowIntegrityLevel(string directoryPath, Action<string>? log = null)
+    {
+        try
+        {
+            string full = Path.GetFullPath(directoryPath).TrimEnd('\\');
+            Directory.CreateDirectory(full);
+
+            if (HasLowIntegrityLevel(full))
+                return true;
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "icacls.exe",
+                Arguments = $"\"{full}\" /setintegritylevel (OI)(CI)L",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> errTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(10000))
+            {
+                try { proc.Kill(); } catch { }
+                return false;
+            }
+
+            _ = outTask.GetAwaiter().GetResult();
+            string err = errTask.GetAwaiter().GetResult().Trim();
+
+            if (proc.ExitCode == 0 && HasLowIntegrityLevel(full))
+            {
+                log?.Invoke($"Applied Low Mandatory Integrity Level ACL to {full} (required for sandboxed LocalLow apps).");
+                return true;
+            }
+
+            log?.Invoke($"Warning: Could not apply Low Mandatory Integrity Level to {full} (exit {proc.ExitCode}: {err}).");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"Warning: Low Integrity Level ACL check failed for {directoryPath}: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool HasLowIntegrityLevel(string directoryPath)
+    {
+        try
+        {
+            string full = Path.GetFullPath(directoryPath).TrimEnd('\\');
+            if (!Directory.Exists(full))
+                return false;
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "icacls.exe",
+                Arguments = $"\"{full}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc == null) return false;
+
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync();
+            Task<string> errTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(); } catch { }
+                return false;
+            }
+
+            string output = outTask.GetAwaiter().GetResult();
+            _ = errTask.GetAwaiter().GetResult();
+            return proc.ExitCode == 0 && output.Contains("Low Mandatory Level", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsDirectoryWritable(string directoryPath, out string? error)
+    {
+        error = null;
+        string full = Path.GetFullPath(directoryPath).TrimEnd('\\');
+        string probe = Path.Combine(full, $".nvcm_writecheck_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            Directory.CreateDirectory(full);
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+            return false;
+        }
+    }
+
+    public static string? GetUserEnvironmentVariable(string name)
+    {
+        try
+        {
+            return Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static void SetUserEnvironmentVariableAndBroadcast(string name, string? value)
     {
         Environment.SetEnvironmentVariable(name, value, EnvironmentVariableTarget.User);
@@ -158,9 +379,16 @@ public static class JunctionHelper
     {
         if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
             return false;
-        return string.Equals(
-            Path.GetFullPath(a).TrimEnd('\\'),
-            Path.GetFullPath(b).TrimEnd('\\'),
-            StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(a).TrimEnd('\\'),
+                Path.GetFullPath(b).TrimEnd('\\'),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

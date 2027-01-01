@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using NvidiaCacheMover.Models;
 using NvidiaCacheMover.Services;
@@ -16,8 +17,10 @@ public partial class MainWindow : Window
 {
     private readonly CacheMigrationService _service = new();
     private readonly List<CacheItemModel> _items;
+    private readonly DispatcherTimer _targetRefreshDebounce;
     private List<DriveCardModel> _drives = [];
     private bool _isBusy;
+    private bool _isLoaded;
 
     private const int GWL_STYLE = -16;
     private const int WS_CAPTION = 0x00C00000;
@@ -81,6 +84,14 @@ public partial class MainWindow : Window
         string initialTarget = _service.DetectInitialTargetRoot(_items);
         TargetPathTextBox.Text = initialTarget;
 
+        _targetRefreshDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        _targetRefreshDebounce.Tick += async (_, _) =>
+        {
+            _targetRefreshDebounce.Stop();
+            if (!_isBusy && _isLoaded)
+                await RefreshItemsOnlyAsync();
+        };
+
         SourceInitialized += (_, _) => ApplyWindows11WindowStyling();
         StateChanged += (_, _) =>
         {
@@ -88,7 +99,11 @@ public partial class MainWindow : Window
                 ? new Thickness(8)
                 : new Thickness(0);
         };
-        Loaded += async (_, _) => await RefreshDashboardAsync("Live NT kernel engine initialized. Ready to relocate caches.");
+        Loaded += async (_, _) =>
+        {
+            _isLoaded = true;
+            await RefreshDashboardAsync("Live NT kernel engine initialized. Ready to verify or relocate caches.");
+        };
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -161,20 +176,36 @@ public partial class MainWindow : Window
         DriveCardsControl.ItemsSource = _drives;
         UpdateSelectedDriveHighlight();
 
+        await RefreshItemsOnlyAsync();
+
+        if (!string.IsNullOrWhiteSpace(logMessage))
+            AppendLog(logMessage);
+    }
+
+    private async Task RefreshItemsOnlyAsync()
+    {
         string targetRoot = string.IsNullOrWhiteSpace(TargetPathTextBox.Text)
             ? @"D:\NVIDIA_Cache"
             : TargetPathTextBox.Text.Trim();
 
         await _service.RefreshAllAsync(_items, targetRoot);
+        UpdateHeroCounters();
+    }
 
+    private void UpdateHeroCounters()
+    {
         long totalBytes = _items.Sum(i => i.SizeBytes);
-        int linkedCount = _items.Count(i => i.IsLinked);
+        int atTargetCount = _items.Count(i => i.IsLinkedToCurrentTarget);
+        int brokenCount = _items.Count(i => i.IsBrokenLink);
+        int otherLinkedCount = _items.Count(i => i.State is CacheLinkState.LinkedSharedRoot or CacheLinkState.LinkedElsewhere);
 
         TotalCacheHeroText.Text = CacheItemModel.FormatBytes(totalBytes);
-        ActiveLinksChipText.Text = $"{linkedCount}/{_items.Count} Linked";
-
-        if (!string.IsNullOrWhiteSpace(logMessage))
-            AppendLog(logMessage);
+        if (brokenCount > 0)
+            ActiveLinksChipText.Text = $"{atTargetCount}/{_items.Count} OK · {brokenCount} Broken";
+        else if (otherLinkedCount > 0)
+            ActiveLinksChipText.Text = $"{atTargetCount}/{_items.Count} Target · {otherLinkedCount} Other";
+        else
+            ActiveLinksChipText.Text = $"{atTargetCount}/{_items.Count} At Target";
     }
 
     private void UpdateSelectedDriveHighlight()
@@ -227,6 +258,7 @@ public partial class MainWindow : Window
         CleanOtaBtn.IsEnabled = !busy;
         RestoreBtn.IsEnabled = !busy;
         RefreshBtn.IsEnabled = !busy;
+        VerifyBtn.IsEnabled = !busy;
         BrowseBtn.IsEnabled = !busy;
         TargetPathTextBox.IsEnabled = !busy;
     }
@@ -269,9 +301,14 @@ public partial class MainWindow : Window
     private void TargetPathTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         UpdateSelectedDriveHighlight();
+        if (_isLoaded && !_isBusy)
+        {
+            _targetRefreshDebounce.Stop();
+            _targetRefreshDebounce.Start();
+        }
     }
 
-    private void DriveCard_Click(object sender, RoutedEventArgs e)
+    private async void DriveCard_Click(object sender, RoutedEventArgs e)
     {
         if (_isBusy) return;
         if (sender is Button { Tag: string suggestedPath })
@@ -279,6 +316,7 @@ public partial class MainWindow : Window
             TargetPathTextBox.Text = suggestedPath;
             UpdateSelectedDriveHighlight();
             AppendLog($"Target volume selected -> {suggestedPath}");
+            await RefreshItemsOnlyAsync();
         }
     }
 
@@ -295,7 +333,7 @@ public partial class MainWindow : Window
         LogTextBox.Clear();
     }
 
-    private void BrowseBtn_Click(object sender, RoutedEventArgs e)
+    private async void BrowseBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_isBusy) return;
 
@@ -318,6 +356,7 @@ public partial class MainWindow : Window
             TargetPathTextBox.Text = dlg.FolderName;
             UpdateSelectedDriveHighlight();
             AppendLog($"Selected custom folder -> {dlg.FolderName}");
+            await RefreshItemsOnlyAsync();
         }
     }
 
@@ -359,6 +398,38 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void VerifyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy) return;
+        SetBusy(true);
+        try
+        {
+            string targetRoot = TargetPathTextBox.Text.Trim();
+            AppendLog($"Running live verification against {targetRoot}...");
+            var results = await _service.VerifyAllAsync(_items, targetRoot, AppendLog);
+            UpdateHeroCounters();
+
+            int healthy = results.Count(r => r.IsHealthy);
+            int errors = results.Count(r => r.Errors.Count > 0);
+
+            if (errors > 0)
+                ShowToast($"Verification found {errors} error(s) ({healthy}/{results.Count} healthy at target). Check telemetry.", isError: true);
+            else if (healthy == results.Count)
+                ShowToast($"All {healthy}/{results.Count} cache modules are linked & verified OK!");
+            else
+                ShowToast($"{healthy}/{results.Count} linked & verified at target; {results.Count - healthy} module(s) not yet moved.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Verify error: {ex.Message}");
+            ShowToast($"Verification failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
     private async void MoveAndLinkBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_isBusy) return;
@@ -379,11 +450,22 @@ public partial class MainWindow : Window
             var progress = new Progress<double>(pct => ActionProgressBar.Value = pct);
             AppendLog($"Relocating {selected.Count} module(s) -> {targetRoot}");
 
-            await _service.MoveAndLinkSelectedAsync(selected, targetRoot, AppendLog, progress);
-            await RefreshDashboardAsync("All selected modules migrated & linked successfully.");
-
+            var result = await _service.MoveAndLinkSelectedAsync(selected, targetRoot, AppendLog, progress);
             ActionProgressBar.Value = 100;
-            ShowToast($"Relocated & linked {selected.Count} cache module(s) to {Path.GetFullPath(targetRoot)}.");
+
+            if (result.AllSucceeded)
+            {
+                string summary = result.ChangedCount == 0
+                    ? $"All {result.AlreadyDoneCount} selected module(s) are already moved & verified at {Path.GetFullPath(targetRoot)}."
+                    : $"Done: {result.ChangedCount} migrated & verified, {result.AlreadyDoneCount} already in place.";
+                ShowToast(summary);
+            }
+            else
+            {
+                ShowToast(
+                    $"Partial result: {result.ChangedCount} migrated, {result.AlreadyDoneCount} already moved, {result.FailedCount} failed — check telemetry.",
+                    isError: true);
+            }
         }
         catch (Exception ex)
         {
@@ -392,6 +474,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            await RefreshDashboardAsync();
             SetBusy(false);
         }
     }
@@ -408,7 +491,6 @@ public partial class MainWindow : Window
         {
             string targetRoot = TargetPathTextBox.Text.Trim();
             long freed = await _service.CleanOtaArtifactsAsync(otaItem, targetRoot, AppendLog);
-            await RefreshDashboardAsync();
 
             ShowToast(freed > 0
                 ? $"Purged {CacheItemModel.FormatBytes(freed)} of leftover NVIDIA driver installers."
@@ -421,6 +503,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            await RefreshDashboardAsync();
             SetBusy(false);
         }
     }
@@ -453,10 +536,17 @@ public partial class MainWindow : Window
         {
             string targetRoot = TargetPathTextBox.Text.Trim();
             var progress = new Progress<double>(pct => ActionProgressBar.Value = pct);
-            await _service.RestoreSelectedToDefaultAsync(selected, targetRoot, AppendLog, progress);
-            await RefreshDashboardAsync("Selected modules restored to default C: folders.");
+            var result = await _service.RestoreSelectedToDefaultAsync(selected, targetRoot, AppendLog, progress);
             ActionProgressBar.Value = 100;
-            ShowToast($"Restored {selected.Count} cache module(s) back to C:.");
+
+            if (result.AllSucceeded)
+            {
+                ShowToast($"Restored {result.ChangedCount} cache module(s) back to C: ({result.AlreadyDoneCount} already local).");
+            }
+            else
+            {
+                ShowToast($"Restore finished with {result.FailedCount} error(s) — check telemetry.", isError: true);
+            }
         }
         catch (Exception ex)
         {
@@ -465,6 +555,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            await RefreshDashboardAsync();
             SetBusy(false);
         }
     }
